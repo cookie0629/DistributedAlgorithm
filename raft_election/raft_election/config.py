@@ -10,10 +10,11 @@ from urllib.parse import urlsplit
 @dataclass(frozen=True)
 class Config:
     nodes: dict[str, str]
-    heartbeat_interval_ms: float = 100
-    election_timeout_min_ms: float = 500
-    election_timeout_max_ms: float = 1000
-    rpc_timeout_ms: float = 200
+    heartbeat_interval_ms: float = 500
+    election_timeout_min_ms: float = 2500
+    election_timeout_max_ms: float = 3000
+    rpc_timeout_ms: float = 1200
+    commit_timeout_ms: float = 3000
 
     @classmethod
     def load(cls, path: str, node_id: str) -> "Config":
@@ -21,7 +22,7 @@ class Config:
         if not isinstance(raw, dict):
             raise ValueError("Configuration must be a JSON object")
         allowed = {"nodes", "heartbeat_interval_ms", "election_timeout_min_ms",
-                   "election_timeout_max_ms", "rpc_timeout_ms"}
+                   "election_timeout_max_ms", "rpc_timeout_ms", "commit_timeout_ms"}
         if raw.keys() - allowed:
             raise ValueError(f"Unknown configuration keys: {sorted(raw.keys() - allowed)}")
         members = raw.get("nodes")

@@ -7,5 +7,6 @@
   "heartbeat_interval_ms": 100,
   "election_timeout_min_ms": 500,
   "election_timeout_max_ms": 1000,
-  "rpc_timeout_ms": 200
+  "rpc_timeout_ms": 200,
+  "commit_timeout_ms": 3000
 }

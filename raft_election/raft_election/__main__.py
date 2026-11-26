@@ -10,7 +10,7 @@ from .server import make_server
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Raft leader election and status API")
+    parser = argparse.ArgumentParser(description="In-memory Raft elections, log replication and REST API")
     parser.add_argument("--node-id", required=True)
     parser.add_argument("--config", required=True, help="Static cluster JSON configuration")
     args = parser.parse_args()

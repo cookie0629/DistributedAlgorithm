@@ -1,9 +1,55 @@
 """HTTP wire models keep the field names used in the Raft paper."""
 
 from dataclasses import dataclass
+import copy
+import json
 
 
 MAX_BODY_BYTES = 64 * 1024
+MAX_COMMAND_BYTES = 32 * 1024
+
+
+class PayloadTooLarge(ValueError):
+    pass
+
+
+def json_bytes(value) -> bytes:
+    """统一编码规则，用同一种规则测量大小并发送 RPC；拒绝 NaN/Infinity。"""
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def reject_constant(value: str):
+    raise ValueError(f"Nonstandard JSON constant: {value}")
+
+
+def parse_command(body: dict):
+    if "command" not in body:
+        raise ValueError("command is required")
+    command = body["command"]
+    if (not isinstance(command, dict) or set(command) != {"op", "key", "value"}
+            or command.get("op") != "set"):
+        raise ValueError('command must be {"op":"set","key":"...","value":...}')
+    if not isinstance(command["key"], str) or not command["key"].strip():
+        raise ValueError("set key must be a nonempty string")
+    if len(json_bytes(command)) > MAX_COMMAND_BYTES:
+        raise PayloadTooLarge("Encoded command exceeds 32 KiB")
+    return copy.deepcopy(command)
+
+
+@dataclass(frozen=True)
+class LogEntry:
+    term: int
+    command: object
+
+    @classmethod
+    def parse(cls, body: dict) -> "LogEntry":
+        if not isinstance(body, dict):
+            raise ValueError("Each log entry must be an object")
+        term = integer(body, "term")
+        if term == 0:
+            raise ValueError("Log entry term must be positive")
+        return cls(term, parse_command(body))
 
 
 def integer(body: dict, name: str) -> int:
@@ -42,17 +88,23 @@ class AppendEntries:
     leaderId: str
     prevLogIndex: int
     prevLogTerm: int
-    entries: list
+    entries: list[LogEntry]
     leaderCommit: int
 
     @classmethod
     def parse(cls, body: dict, members: dict[str, str]) -> "AppendEntries":
         entries = body.get("entries")
-        if not isinstance(entries, list) or entries:
-            raise ValueError("Only empty entries (heartbeats) are supported")
-        return cls(integer(body, "term"), member(body, "leaderId", members),
-                   integer(body, "prevLogIndex"), integer(body, "prevLogTerm"),
-                   [], integer(body, "leaderCommit"))
+        if not isinstance(entries, list):
+            raise ValueError("entries must be a list")
+        term = integer(body, "term")
+        prev_term = integer(body, "prevLogTerm")
+        parsed = [LogEntry.parse(entry) for entry in entries]
+        terms = [prev_term] + [entry.term for entry in parsed]
+        if any(left > right for left, right in zip(terms, terms[1:])) or terms[-1] > term:
+            raise ValueError("Log terms must be nondecreasing and not exceed leader term")
+        return cls(term, member(body, "leaderId", members),
+                   integer(body, "prevLogIndex"), prev_term,
+                   parsed, integer(body, "leaderCommit"))
 
 
 def parse_response(body: dict, flag: str) -> tuple[int, bool]:

@@ -1,1 +1,1 @@
-"""A standard-library-only Raft leader election example."""
+"""Standard-library-only in-memory Raft elections and log replication."""

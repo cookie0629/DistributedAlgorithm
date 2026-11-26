@@ -1,12 +1,13 @@
-"""Status REST endpoints and the two election RPC endpoints."""
+"""REST 状态、日志与键值查询、写入入口，以及两个 Raft RPC。"""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
 from urllib.parse import urlsplit
 
-from .node import NodeUnavailable, RaftNode
-from .protocol import AppendEntries, MAX_BODY_BYTES, RequestVote
+from .node import NodeUnavailable, RaftNode, WriteRejected
+from .protocol import (AppendEntries, MAX_BODY_BYTES, PayloadTooLarge, RequestVote,
+                       json_bytes, parse_command, reject_constant)
 
 
 def make_server(node: RaftNode) -> ThreadingHTTPServer:
@@ -19,7 +20,7 @@ def make_server(node: RaftNode) -> ThreadingHTTPServer:
             pass  # Role/term changes are logged by the node, rather than every heartbeat.
 
         def _reply(self, status: int, body: dict) -> None:
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            data = json_bytes(body)
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -33,20 +34,25 @@ def make_server(node: RaftNode) -> ThreadingHTTPServer:
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
-            if path not in ("/status", "/health"):
+            if path not in ("/status", "/health", "/log", "/state"):
                 self._reply(404, {"error": "Unknown endpoint"})
                 return
             try:
-                snapshot = node.status()
-                body = snapshot if path == "/status" else {
-                    "status": "ok", "nodeId": snapshot["nodeId"]}
+                if path == "/state":
+                    body = node.show_state()
+                elif path == "/log":
+                    body = node.show_log()
+                else:
+                    snapshot = node.status()
+                    body = snapshot if path == "/status" else {
+                        "status": "ok", "nodeId": snapshot["nodeId"]}
                 self._reply(200, body)
             except NodeUnavailable as exc:
                 self._reply(503, {"error": str(exc)})
 
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
-            if path not in ("/raft/request-vote", "/raft/append-entries"):
+            if path not in ("/raft/request-vote", "/raft/append-entries", "/entries"):
                 self._reply(404, {"error": "Unknown endpoint"})
                 return
             try:
@@ -61,17 +67,23 @@ def make_server(node: RaftNode) -> ThreadingHTTPServer:
                 data = self.rfile.read(length)
                 if len(data) != length:
                     raise ValueError("Request body is shorter than Content-Length")
-                body = json.loads(data.decode("utf-8"))
+                body = json.loads(data.decode("utf-8"), parse_constant=reject_constant)
                 if not isinstance(body, dict):
                     raise ValueError("Request body must be a JSON object")
-                if path == "/raft/request-vote":
+                if path == "/entries":
+                    response = node.add_entry(parse_command(body))
+                elif path == "/raft/request-vote":
                     request = RequestVote.parse(body, node.config.nodes)
                     response = node.request_vote(request)
                 else:
                     request = AppendEntries.parse(body, node.config.nodes)
                     response = node.append_entries(request)
-                self._reply(200, response)
-            except (ValueError, UnicodeError) as exc:
+                self._reply(201 if path == "/entries" else 200, response)
+            except WriteRejected as exc:
+                self._reply(exc.status, exc.body)
+            except PayloadTooLarge as exc:
+                self._reply(413, {"error": str(exc)})
+            except (ValueError, UnicodeError, RecursionError) as exc:
                 self._reply(400, {"error": str(exc)})
             except (OSError, TimeoutError):
                 self._reply(408, {"error": "Timed out reading request"})
