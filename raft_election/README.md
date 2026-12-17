@@ -1,139 +1,100 @@
-# Python Raft 演示
+# 用浏览器演示 Raft
 
-三个节点会选出一个 Leader。你可以让 Leader 把 `x` 设为 `3`，再查看这条命令怎样出现在其他节点的日志和键值状态里。运行需要 Python 3.13 或更高版本，使用标准库。
+**用手机改值、电脑展示结果**，先启动节点，再看下面的 [手机热点演示](#手机热点演示)。只用电脑时，按第 1～3 步操作。第 4 步可以演示纯内存存储。
 
-## 启动三个节点
+**先记住两点**。点 **写入 · POST** 看 `leader_log_index`（写到了日志第几条），点 **读取 · GET** 看 `key` 和 `value`。这两个按钮对应[老师提供的接口文件](../Book/openapi_lock.json)里的 `/query`。
 
-打开三个 PowerShell 窗口，每个窗口先运行同一条命令进入项目目录。
+## 1. 双击启动
 
-```powershell
-Set-Location F:\7\PA\raft_election
-```
+如果之前开过旧版，先关闭旧节点和手机入口窗口，再统一启动新版。启动日志中的 `"storage": "memory"` 表示本次运行只用内存。旧版 `data/` 里的文件不用删，新版不会读取或更新它们。
 
-然后每个窗口各运行下面一行，对应端口为 8001、8002、8003。演示结束后，在各窗口按 Ctrl+C 停止节点。
+在 Windows 上装好 Python 3.13 或更高版本。打开 `raft_election` 文件夹，双击 **`demo.cmd`**，会出现 `n1`、`n2`、`n3` 三个窗口。先都留着。
 
-```powershell
-python -m raft_election --node-id n1 --config configs/cluster.json
-python -m raft_election --node-id n2 --config configs/cluster.json
-python -m raft_election --node-id n3 --config configs/cluster.json
-```
+等两秒，按 [cluster.json](configs/cluster.json) 里的 n1 地址打开演示页。
 
-## 找到 Leader，写入 x=3
+- 当前配置使用 [电脑 Wi-Fi 地址](http://192.168.43.6:8001/demo)。先确认电脑仍使用这个 IP，地址变了就把配置里的三个 IP 一起更新后重启。电脑、手机和老师的设备都可在受信任的热点内直接访问，需允许相应设备连接 TCP 8001～8003。此时跳过 `phone.cmd`，直接看“手机上操作”。
+- 如果三个 IP 均改成了 `127.0.0.1`，电脑打开 [本机演示页](http://127.0.0.1:8001/demo)。手机访问按下面的代理步骤操作。
 
-在第四个 PowerShell 窗口运行下面的命令。如果暂时找不到 Leader，等一会儿再运行这段。
+如果显示 `follower`，点 **前往 Leader**。如果正在选举，稍等一下再刷新。
 
-```powershell
-$nodes = 8001..8003 | ForEach-Object {
-    Invoke-RestMethod "http://127.0.0.1:$_/status"
-}
-$leader = $nodes | Where-Object role -eq 'leader' | Select-Object -First 1
-if (-not $leader) { throw 'Leader not found. Wait and try again.' }
-$leaderUrl = $leader.leaderUrl
+## 手机热点演示
 
-Invoke-RestMethod "$leaderUrl/entries" -Method Post -ContentType 'application/json' `
-    -Body '{"command":{"op":"set","key":"x","value":3}}' | ConvertTo-Json -Depth 5
-```
+### 电脑上准备（仅回环配置需要手机代理）
 
-成功时返回 HTTP 201，响应带有 `committed: true`、`applied: true` 和 `result`，表示命令已提交，Leader 也已经把 `x` 设成了 `3`。
+1. 打开手机的个人热点，让电脑通过 **Wi-Fi** 连上这台手机。演示期间保持热点开启。
+2. 如果 `Raft n1`、`Raft n2`、`Raft n3` 三个窗口已经开着，就沿用它们。首次启动按第 1 步双击 `demo.cmd`。
+3. 在同一个文件夹里双击 **`phone.cmd`**。等几秒，出现 **Raft - Phone** 窗口。保留这个窗口，记下里面显示的第一条网址。
+4. 在电脑浏览器中先打开这条网址，确认能看到「Raft 键值存储」。电脑上也可以保留第 1 步打开的本机页面，用来和手机对照。
 
-## 看日志和结果
+例如，电脑的 Wi-Fi 地址是 `192.168.43.6`，开热点的手机是 `192.168.43.1`。手机访问的是**电脑地址**。重新连接热点后地址可能改变，重新打开 `phone.cmd`，以窗口显示的网址为准。
 
-```powershell
-Invoke-RestMethod "$leaderUrl/log" | ConvertTo-Json -Depth 5
-8001..8003 | ForEach-Object {
-    Invoke-RestMethod "http://127.0.0.1:$_/state" | ConvertTo-Json -Depth 5
-}
-```
+### 手机上操作
 
-`/log` 里能找到 `set x=3` 这条命令。`/state` 的 `values` 是各节点执行后的键值，稍等片刻，三个节点都应看到 `"x": 3`。
+1. 在**开热点的那台手机**上打开 Chrome 或 Safari。在地址栏输入完整网址，包含开头的 `http://`、端口和末尾的 `/demo`。假设窗口里是上面的示例地址，就打开 [http://192.168.43.6:8001/demo](http://192.168.43.6:8001/demo)。
+2. 看到 `follower` 就点 **前往 Leader**。看到 `leader` 且两个按钮都能点击，就可以读写了。如果出现本地网络访问提示，允许浏览器访问。
+3. 请老师在 **键 Key** 填 `x`，在 **值 Value** 填一个现场指定的数字，例如 `88`，点 **写入 · POST**。下方出现 `HTTP 200` 和 `{"leader_log_index": 2}` 就说明已经写好。日志编号可能不同。
+4. 回到电脑的 Leader 页面，键也填 `x`，直接点 **读取 · GET**。下方应该显示 `{"key":"x","value":88}`。上面的值输入框只用来准备下一次写入。
+5. 反过来，在电脑上把值改成 `99`，点 **写入 · POST**，再让老师在手机上点 **读取 · GET**，确认读到 `99`。想展示复制时，再点 **查看副本** 下的三个节点。
 
-- **409** 表示接收写入的节点当前不是 Leader，或等待期间失去了 Leader 身份。重新查 `/status` 找到 Leader，看 `/log` 确认原写入的情况。
-- **504** 表示等待超时，原命令仍可能稍后提交。查看 `/log` 和 `/state` 后再决定是否重试。
-- **重启** 会清空该节点的内存日志和键值。若其他节点还保留日志，重启的节点可以通过复制补齐。
+> Я меняю значение на телефоне и читаю его на компьютере. POST возвращает индекс записи в журнале, а GET — ключ и значение.
 
-## 发送 10 条日志，观察空节点补齐
+要继续演示 Leader 故障，直接做第 3 步，把示例中的 `8` 换成刚才写入的最后一个值。演示结束后关闭 **Raft - Phone** 窗口即可停止手机访问。电脑端的三个节点可以继续运行。
 
-先停止上一轮的节点，让这轮从空日志开始。在项目目录的 PowerShell 中生成一份心跳间隔为 0.5 秒的临时配置。选举超时也调长，给心跳留出余量。
+### 手机打不开时
 
-```powershell
-$config = Get-Content configs/cluster.json -Raw | ConvertFrom-Json
-$config.heartbeat_interval_ms = 500
-$config.election_timeout_min_ms = 2500
-$config.election_timeout_max_ms = 3000
-$config | ConvertTo-Json -Depth 5 | Set-Content "$env:TEMP/raft-heartbeat-500.json" -Encoding utf8
-```
-
-在两个 PowerShell 窗口中各运行一行，暂时让 n3 保持关闭。三成员集群有两个在线节点就能选出 Leader 并提交日志。
-
-```powershell
-python -m raft_election --node-id n1 --config "$env:TEMP/raft-heartbeat-500.json"
-python -m raft_election --node-id n2 --config "$env:TEMP/raft-heartbeat-500.json"
-```
-
-### 1. 用浏览器找 Leader
-
-等几秒，再用浏览器打开 `http://127.0.0.1:8001/status` 和 `http://127.0.0.1:8002/status`。哪个页面显示 `"role": "leader"`，就把哪个地址填进下面这行。这里以 8001 当选为例。如果两个页面都还没有 Leader，过一会儿再刷新。
-
-```powershell
-$leaderUrl = 'http://127.0.0.1:8001'
-```
-
-### 2. 先手动写一条，再看日志
-
-在同一个 PowerShell 窗口运行下面两行。
-
-```powershell
-$body = '{"command":{"op":"set","key":"x","value":1}}'
-Invoke-RestMethod -Uri "$leaderUrl/entries" -Method Post -ContentType 'application/json' -Body $body
-```
-
-第一行准备命令，意思是「把 `x` 设为 `1`」。第二行才把它发出去。`-Method Post` 表示提交这条命令，`-Body $body` 表示请求里装着刚才那段 JSON。
-
-看到 `index = 1` 和 `committed = True` 后，在浏览器打开 **Leader 地址加上 `/log`**，例如 `http://127.0.0.1:8001/log`。在 `entries` 里就能看到第一条命令。再打开同一个节点的 `/state`，在 `values` 里可以看到执行后的 `"x": 1`。
-
-### 3. 用同样的方法写完剩下九条
-
-```powershell
-foreach ($value in 2..10) {
-    $body = @"
-{"command":{"op":"set","key":"x","value":$value}}
-"@
-    Invoke-RestMethod -Uri "$leaderUrl/entries" -Method Post -ContentType 'application/json' -Body $body -ErrorAction Stop
-}
-```
-
-`2..10` 是 2 到 10。每轮把 `$value` 换成一个数字，再发一次和刚才相同的 `POST`。`@"` 和 `"@` 之间的 JSON 会用当前的数字替换 `$value`。第一条手动发，剩下九条用循环发，总共 10 条。
-
-**答辩时可以边点边讲。**「我先在 `/status` 找到 Leader，再向它的 `/entries` 发送一条把 `x` 设为 `1` 的命令。Leader 先把命令记入日志，另一个在线节点保存并确认后，Leader 就能提交并执行。我打开 `/log` 给您看这条记录，再打开 `/state` 给您看执行结果。接下来重复同样的请求，把 `x` 依次设为 2 到 10。」
-
-**По-русски.** Через `/status` я нахожу лидера. Затем отправляю ему `POST /entries` с командой `set x=1`. Лидер добавляет команду в журнал, получает подтверждение от второго узла и выполняет её. В `/log` видна запись, а в `/state` — значение `x`. Цикл повторяет тот же запрос для значений от 2 до 10.
-
-### 4. 启动空节点当场看结果
-
-等第 10 条写入成功后，在项目目录的另一个 PowerShell 窗口启动 n3。Leader 会自动把已有日志发给它。
-
-```powershell
-python -m raft_election --node-id n3 --config "$env:TEMP/raft-heartbeat-500.json"
-```
-
-回到客户端窗口确认 n3 有 10 条日志，执行位置 `lastApplied` 到了 10，最终 `values.x` 为 10。刚启动时可以隔一会儿再查。
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8003/log | ConvertTo-Json -Depth 5
-Invoke-RestMethod http://127.0.0.1:8003/state | ConvertTo-Json -Depth 5
-```
-
-### 答辩题：空节点补齐 10 条要多久？
-
-`nextIndex` 是 Leader 下次准备从第几条开始发。下面从空节点能接收请求时算，假设网络正常，10 条短命令能装进一批。
-
-| Leader 记住的 `nextIndex` | 所需时间 |
+| 看到的情况 | 怎么处理 |
 | --- | --- |
-| `1`。像上面的演示，Leader 在空日志时当选，n3 一直离线。 | 下一次心跳把 10 条一起发过去。通常等 0～0.5 秒，再加传输和处理时间。 |
-| `11`。例如 n3 已同步到第 10 条，重启后日志清空，原 Leader 还记得它的旧进度。 | 第一次请求收到 `success: false` 和 `nextIndexHint: 1`。Leader 立即从第 1 条重发，一批发齐 10 条。时间主要是等第一次心跳的 0～0.5 秒，再加两次 RPC 的传输和处理时间。 |
+| 电脑能开 `127.0.0.1`，手机打不开 | 手机上的 `127.0.0.1` 指向手机自己。复制 **Raft - Phone** 窗口中的电脑网址，确认浏览器使用 `http://`。 |
+| 显示 `node_offline` 或端口 8001 对应的节点已关闭 | 双击 `demo.cmd` 启动尚未运行的集群。如果只停了一台，就用窗口中另一条网址，端口为 `8002` 或 `8003`。 |
+| 按钮是灰色，或显示正在选举 | 确认至少两个节点在线，等两秒刷新，点击 **前往 Leader**。 |
+| 电脑能打开热点网址，手机一直超时 | 检查手机浏览器的本地网络权限和下面的 Windows 防火墙规则。若热点限制手机访问已连接设备，可换一台支持该功能的手机开热点并用它访问。 |
 
-想演示第二种情况，等 n3 同步完后，只重启 n3。Leader 的终端会显示 `replication_rewind`，其中 `prevLogIndex` 是 `10`，`nextIndex` 是 `1`。再打开 n3 的 `/log`，就能看到补回来的 10 条记录。
+<details>
+<summary>仅当手机连接超时时，展开查看 Windows 防火墙设置</summary>
 
-**По-русски.** При `nextIndex = 1` лидер отправляет все 10 коротких записей одним запросом. При `nextIndex = 11` пустой узел отвечает `success: false` и `nextIndexHint: 1`. Лидер сразу отправляет все записи с первой, без ожидания следующего интервала. Интервал 0,5 с определяет ожидание первой отправки, а обмен запросами занимает дополнительное время.
+若 Windows 把热点识别为「公用」网络，可以只给热点手机放行演示端口。以下操作需要 Windows 管理员权限。
 
-老师问的两行代码和空 Follower 补齐过程，见 [CODE_GUIDE.md](F:/7/PA/raft_election/CODE_GUIDE.md)。
+1. 按 **Win + R**，输入 `wf.msc`，按回车。左侧点 **入站规则**，右侧点 **新建规则**。
+2. 选择 **自定义** → **所有程序**。在「协议和端口」中选 **TCP**，本地端口选 **特定端口**，填 `8001-8003`。远程端口保持「所有端口」。
+3. 在「作用域」中，本地 IP 选 **下列 IP 地址** → **添加**，填窗口里的电脑 Wi-Fi 地址（例如 `192.168.43.6`）。远程 IP 也选 **下列 IP 地址** → **添加**，填手机热点网关（例如 `192.168.43.1`）。
+4. 选 **允许连接**。在「配置文件」中只勾当前热点对应的类型（例如 **公用**）。名称填 `Raft 手机演示`，点 **完成**，然后在手机上刷新。
+5. 演示结束后，在「入站规则」里找到 `Raft 手机演示`，右键 **禁用规则**。下次若 IP 改变，在规则的 **属性 → 作用域** 中更新两个地址。
+
+</details>
+
+## 2. 亲手写入、读取
+
+| 你来操作 | 给老师看 |
+| --- | --- |
+| 保留默认的键 `x` 和值 `3`，点 **写入 · POST** | `POST /query` 返回 `HTTP 200` 和 `{"leader_log_index": 2}`，数字以现场为准 |
+| 把输入框里的 `3` 改成 `8`，先点 **读取 · GET** | 读到的还是 `3`，因为还没写入 `8` |
+| 点 **写入 · POST**，再点 **读取 · GET** | POST 返回新的日志索引，GET 返回 `{"key":"x","value":8}` |
+| 在 **查看副本** 一行分别点 `n1`、`n2`、`n3` | 每台的 `values` 里都有 `"x": 8`。刚写完若有节点落后，刷新一下 |
+
+**老师想看特殊情况时**，把值填成 `null`，写入再读取，能看到 `200` 和 `"value": null`。换一个从没写过的键直接读取，会看到 `404 not_found`。继续下面的演示前，把 `x` 写回 `8`。
+
+如果写入超时、断线或收到 `503`，先切换到在线节点，找到 Leader 并读取核对。请求可能稍后生效，别连点写入。
+
+## 3. 关掉 Leader，再读一次
+
+1. 回到演示页，看顶部写的是哪个节点。假如是 `n2 · leader`，就关掉 **Raft n2** 窗口，保留浏览器和另外两个节点。
+2. 等两秒，在页面底部的 **切换节点** 中点任意一个还在线的节点。如果看到 **前往 Leader**，点进去。
+3. 点 **读取 · GET**。给老师看，**Leader 换了，`x` 仍是 `8`**。
+
+> 答辩时可以说「写入得到多数派确认后才会成功。现在我关掉 Leader，剩下两台选出了新的 Leader，刚才的数据还在。」
+>
+> Запись подтверждена большинством узлов. Я останавливаю лидера. Два оставшихся узла выбирают нового лидера. Значение сохранилось.
+
+## 4. 演示纯内存存储
+
+**这一步会清空本次演示的全部数据，放在最后做。**
+
+1. 关掉剩余的所有 Raft 节点窗口。单独关浏览器或手机入口不会清空节点。
+2. 再双击 `demo.cmd`，等选出 Leader 后刷新演示页，前往当前 Leader。
+3. 键填 `x`，先点 **读取 · GET**，应看到 `404 not_found`。点击 **写入 · POST** 后才会重新创建这个键。
+
+> 每个节点把数据放在自己的内存里。只关 Leader 时，另外两台还有副本。所有节点都关闭后，副本就全部消失了。
+>
+> Каждый узел хранит данные в оперативной памяти. После смены лидера данные сохраняются на других узлах. После остановки всех узлов данные теряются.
+
+[第三题讲解](思路讲解.md) · [代码导读](CODE_GUIDE.md) · [n2 演示页](http://127.0.0.1:8002/demo) · [n3 演示页](http://127.0.0.1:8003/demo)

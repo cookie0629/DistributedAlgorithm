@@ -4,7 +4,10 @@ import http.client
 import json
 from urllib.parse import urlsplit
 
-from .protocol import MAX_BODY_BYTES, json_bytes, reject_constant
+from .protocol import REPLICATION_BATCH_BYTES, json_bytes, reject_constant
+
+
+MAX_RPC_RESPONSE_BYTES = 64 * 1024
 
 
 class HTTPTransport:
@@ -13,16 +16,18 @@ class HTTPTransport:
 
     def call(self, address: str, path: str, body: dict) -> dict:
         url = urlsplit(address)
-        connection = http.client.HTTPConnection(url.hostname, url.port,
-                                                 timeout=self.timeout)
+        data = json_bytes(body)
+        # 大条目传输和 Follower 解码需要额外时间。
+        timeout = max(self.timeout, 2) if len(data) > REPLICATION_BATCH_BYTES else self.timeout
+        connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
         try:
-            connection.request("POST", path, json_bytes(body),
+            connection.request("POST", path, data,
                                {"Content-Type": "application/json"})
             response = connection.getresponse()
-            data = response.read(MAX_BODY_BYTES + 1)
+            data = response.read(MAX_RPC_RESPONSE_BYTES + 1)
             if response.status != 200:
                 raise ValueError(f"RPC returned HTTP {response.status}")
-            if len(data) > MAX_BODY_BYTES:
+            if len(data) > MAX_RPC_RESPONSE_BYTES:
                 raise ValueError("RPC response is too large")
             result = json.loads(data, parse_constant=reject_constant)
             if not isinstance(result, dict):

@@ -1,10 +1,4 @@
-"""内存版 Raft 选举、复制与应用：共享状态在锁内修改，网络在线程池执行。"""
-# Лидер хранит nextIndex для каждого последователя. Если журнал последователя пуст,
-# проверка prevLogIndex завершается отказом с nextIndexHint=1. Лидер сразу отправляет
-# AppendEntries с prevLogIndex=0 и prevLogTerm=0, начиная с первой записи. После успешного
-# ответа он обновляет matchIndex и nextIndex и при необходимости отправляет следующие порции.
-# Получив leaderCommit, последователь применяет подтверждённые записи по порядку
-# и восстанавливает состояние автомата.
+"""内存版 Raft 选举、日志复制与应用。共享状态在锁内修改，网络在线程池执行。"""
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
@@ -17,9 +11,9 @@ from typing import Callable
 
 from .config import Config
 from .events import emit
-from .protocol import (AppendEntries, LogEntry, MAX_BODY_BYTES, PayloadTooLarge,
-                       RequestVote, json_bytes, log_is_up_to_date, parse_command,
-                       parse_response)
+from .protocol import (AppendEntries, LogEntry, MAX_BODY_BYTES, MAX_PROTOCOL_INTEGER,
+                       REPLICATION_BATCH_BYTES, PayloadTooLarge, RequestVote, json_bytes,
+                       log_is_up_to_date, parse_command, parse_response)
 from .transport import HTTPTransport
 from .state_machine import KeyValueStateMachine
 
@@ -28,7 +22,7 @@ class NodeUnavailable(RuntimeError):
     pass
 
 
-class WriteRejected(RuntimeError):
+class ClientRequestError(RuntimeError):
     def __init__(self, status: int, body: dict):
         super().__init__(body["error"])
         self.status = status
@@ -40,16 +34,16 @@ class RaftNode:
                  clock: Callable[[], float] = time.monotonic, rng=None):
         self.node_id = node_id
         self.config = config
-        # 每次创建节点都从初始状态开始，不读取或写入数据库、文件。
+        # 每个进程从空状态启动，运行中的 Leader 通过 AppendEntries 补齐日志。
         self.current_term = 0
         self.voted_for: str | None = None
+        self.log: list[LogEntry] = []
         self.role = "follower"
         self.leader_id: str | None = None
-        self.log: list[LogEntry] = []
         self.commit_index = 0
         self.last_applied = 0
         self._state_machine = KeyValueStateMachine()
-        self._apply_results: list[dict] = []
+        self._apply_results: list[dict | None] = []
         self.next_index: dict[str, int] = {}
         self.match_index: dict[str, int] = {}
         self.peers = {key: url for key, url in config.nodes.items() if key != node_id}
@@ -63,6 +57,7 @@ class RaftNode:
         self._executor = ThreadPoolExecutor(max_workers=max(10, len(self.peers)),
                                              thread_name_prefix="raft-rpc")
         self._busy: set[str] = set()
+        self._heartbeat_busy: set[str] = set()
         self._votes: set[str] = set()
         self._running = False
         self._closed = False
@@ -72,7 +67,7 @@ class RaftNode:
 
     def start(self) -> None:
         with self._condition:
-            if self._closed or self._running:
+            if self._closed or self._thread is not None:
                 raise RuntimeError("Node cannot be started twice")
             self._running = True
             self._reset_deadline()
@@ -171,34 +166,38 @@ class RaftNode:
                 "values": copy.deepcopy(self._state_machine.values),
             }
 
-    def _write_error(self, status: int, message: str,
-                     entry: LogEntry | None = None, index: int | None = None):
+    def _client_error(self, status: int, message: str,
+                      entry: LogEntry | None = None, index: int | None = None):
         body = {"error": message, "leaderId": self.leader_id,
                 "leaderUrl": self.config.nodes.get(self.leader_id)}
         if entry is not None:
             body.update(index=index, term=entry.term, committed=False,
-                        message="Commit not confirmed; entry may commit later. Retrying may duplicate it.")
-        raise WriteRejected(status, body)
+                        message="Commit not confirmed. The entry may commit later.")
+        raise ClientRequestError(status, body)
+
+    def _append_local(self, entry: LogEntry) -> int:
+        index = len(self.log) + 1
+        self.log.append(entry)
+        emit("entry_appended", nodeId=self.node_id, currentTerm=self.current_term,
+             index=index)
+        self._advance_commit()  # 单节点集群的多数派是自己。
+        self._schedule_replication()
+        return index
 
     def add_entry(self, command) -> dict:
-        command = parse_command({"command": command})
+        command = parse_command(command)
+        # 在锁外校验完整 RPC 的大小，避免大值编码占用心跳线程需要的锁。
+        maximum = MAX_PROTOCOL_INTEGER
+        envelope = AppendEntries(maximum, self.node_id, maximum, maximum,
+                                 [LogEntry(maximum, command)], maximum)
+        if len(json_bytes(asdict(envelope))) > MAX_BODY_BYTES:
+            raise PayloadTooLarge("Entry cannot fit in a replication request")
         with self._condition:
             self._require_running()
             if self.role != "leader":
-                self._write_error(409, "not_leader")
+                self._client_error(409, "not_leader")
             entry = LogEntry(self.current_term, command)
-            index = len(self.log) + 1
-            # 在追加之前确认单条 RPC 能放进请求体；使用最大的协议数字预留余量。
-            maximum = 2**63 - 1
-            envelope = asdict(AppendEntries(maximum, self.node_id, maximum, maximum,
-                                            [entry], maximum))
-            if len(json_bytes(envelope)) > MAX_BODY_BYTES:
-                raise PayloadTooLarge("Entry cannot fit in a replication request")
-            self.log.append(entry)
-            emit("entry_appended", nodeId=self.node_id, currentTerm=self.current_term,
-                 index=index)
-            # self._advance_commit()  # 检查多数派，单节点靠自己的副本就能提交。
-            # self._schedule_replication()  # 唤醒计时线程，尽快发送新日志。
+            index = self._append_local(entry)
             deadline = self.clock() + self.config.commit_timeout_ms / 1000
             while True:
                 # 先检查原条目，不能把后来覆盖了同一索引的新条目当成自己的成功。
@@ -209,14 +208,58 @@ class RaftNode:
                             "applied": True,
                             "result": copy.deepcopy(self._apply_results[index - 1])}
                 if not self._running:
-                    self._write_error(503, "node_stopping", entry, index)
+                    self._client_error(503, "node_stopping", entry, index)
                 if self.role != "leader" or self.current_term != entry.term:
-                    self._write_error(409, "leadership_lost", entry, index)
+                    self._client_error(409, "leadership_lost", entry, index)
                 remaining = deadline - self.clock()
                 if remaining <= 0:
-                    self._write_error(504, "commit_timeout", entry, index)
+                    self._client_error(504, "commit_timeout", entry, index)
                 # 等待提交并应用时放开锁，心跳、投票及 RPC 回调才能继续工作。
                 self._condition.wait(timeout=remaining)
+
+    def read_key(self, key: str) -> dict | None:
+        with self._condition:
+            self._require_running()
+            if self.role != "leader":
+                self._client_error(409, "not_leader")
+            term = self.current_term
+            deadline = self.clock() + self.config.commit_timeout_ms / 1000
+
+            # 本任期第一条是 no-op。看到本任期条目已应用，就知道此前的前缀也已应用。
+            while self._term_at(self.last_applied) != term:
+                self._wait_for_read(term, deadline)
+            self._check_read(term, deadline)
+            read_index = self.commit_index
+            votes = {self.node_id}
+            pending = []
+            try:
+                for peer_id, address in self.peers.items():
+                    self._check_read(term, deadline)
+                    # 只带已经确认匹配的前缀，探测无需等待落后副本补齐。
+                    previous = self.match_index[peer_id]
+                    request = AppendEntries(term, self.node_id, previous,
+                                            self._term_at(previous), [], read_index)
+                    pending.append(self._send(peer_id, address, "/raft/append-entries",
+                                              asdict(request), read_votes=votes))
+                while len(votes) < self.majority or self.last_applied < read_index:
+                    self._wait_for_read(term, deadline)
+                self._check_read(term, deadline)
+                return self._state_machine.read(key)
+            finally:
+                for future in pending:
+                    future.cancel()  # 仅取消已排队、还未发送的探测。
+
+    def _check_read(self, term: int, deadline: float) -> float:
+        self._require_running()
+        if self.role != "leader" or self.current_term != term:
+            self._client_error(409, "leadership_lost")
+        remaining = deadline - self.clock()
+        if remaining <= 0:
+            self._client_error(504, "read_timeout")
+        return remaining
+
+    def _wait_for_read(self, term: int, deadline: float) -> None:
+        self._condition.wait(timeout=self._check_read(term, deadline))
 
     def request_vote(self, request: RequestVote) -> dict:
         with self._condition:
@@ -270,8 +313,8 @@ class RaftNode:
                 offset += 1
             if offset < len(request.entries):
                 start = request.prevLogIndex + offset
-                del self.log[start:]
-                self.log.extend(copy.deepcopy(request.entries[offset:]))
+                incoming = copy.deepcopy(request.entries[offset:])
+                self.log[start:] = incoming
                 emit("log_updated", nodeId=self.node_id, currentTerm=self.current_term,
                      lastLogIndex=len(self.log))
             covered = request.prevLogIndex + len(request.entries)
@@ -302,27 +345,31 @@ class RaftNode:
         self.leader_id = self.node_id
         self.next_index = {peer: len(self.log) + 1 for peer in self.peers}
         self.match_index = {peer: 0 for peer in self.peers}
-        self._schedule_replication()
         emit("became_leader", nodeId=self.node_id, currentTerm=self.current_term,
              votes=len(self._votes), majority=self.majority)
+        self._append_local(LogEntry(self.current_term, {"op": "noop"}))
 
     def _broadcast(self, path: str, body: dict) -> None:
         """只用于投票广播，调用者已经持锁。"""
         for peer_id, address in self.peers.items():
-            if self.role != "candidate" or self.current_term != body["term"]:
+            if (not self._running or self.role != "candidate"
+                    or self.current_term != body["term"]):
                 break  # 注册回调时 Future 可能已经完成，当前线程的回调可改变角色。
-            self._send(peer_id, address, path, body)
+            if peer_id not in self._busy:
+                self._send(peer_id, address, path, body)
 
-    def _send(self, peer_id: str, address: str, path: str, body: dict) -> None:
+    def _send(self, peer_id: str, address: str, path: str, body: dict, *,
+              read_votes: set[str] | None = None, heartbeat_only: bool = False) -> Future:
         """锁内登记任务；工作线程只读独立请求快照，不持有节点状态锁。"""
-        if peer_id in self._busy:
-            return
+        if heartbeat_only:
+            self._heartbeat_busy.add(peer_id)
+        elif read_votes is None:
+            self._busy.add(peer_id)
         request = copy.deepcopy(body)
-        self._busy.add(peer_id)
         future = self._executor.submit(self.transport.call, address, path, request)
-        future.add_done_callback(
-            lambda result, peer=peer_id, rpc=path, sent=request:
-                self._receive_response(peer, rpc, sent, result))
+        future.add_done_callback(lambda result: self._receive_response(
+            peer_id, path, request, result, read_votes, heartbeat_only))
+        return future
 
     def _schedule_replication(self) -> None:
         self._next_heartbeat = self.clock()
@@ -331,22 +378,34 @@ class RaftNode:
     def _replicate(self) -> None:
         term = self.current_term
         for peer_id, address in self.peers.items():
-            if self.role != "leader" or self.current_term != term:
+            if not self._running or self.role != "leader" or self.current_term != term:
                 break
             if peer_id in self._busy:
+                # 慢复制期间仍发送心跳，只引用此前已确认的前缀。每个同伴最多一条在途。
+                previous = self.match_index[peer_id]
+                if previous < len(self.log) and peer_id not in self._heartbeat_busy:
+                    heartbeat = AppendEntries(term, self.node_id, previous,
+                                              self._term_at(previous), [], self.commit_index)
+                    self._send(peer_id, address, "/raft/append-entries", asdict(heartbeat),
+                               heartbeat_only=True)
                 continue
             previous = self.next_index[peer_id] - 1
             body = asdict(AppendEntries(term, self.node_id, previous,
                                        self._term_at(previous), [], self.commit_index))
-            # 使用与 transport 相同的编码计量；每次只发送能装下的一批。
+            # 小条目合并发送。已在追加时检查过单条大小，大条目独占一批。
             size = len(json_bytes(body))
-            for entry in self.log[previous:]:
-                wire_entry = asdict(entry)
+            for offset in range(previous, len(self.log)):
+                wire_entry = asdict(self.log[offset])
+                if offset == previous and offset + 1 == len(self.log):
+                    body["entries"].append(wire_entry)
+                    break
                 added = len(json_bytes(wire_entry)) + (1 if body["entries"] else 0)
-                if size + added > MAX_BODY_BYTES:
+                if body["entries"] and size + added > REPLICATION_BATCH_BYTES:
                     break
                 body["entries"].append(wire_entry)
                 size += added
+                if size >= REPLICATION_BATCH_BYTES:
+                    break
             self._send(peer_id, address, "/raft/append-entries", body)
 
     def _advance_commit(self) -> None:
@@ -364,7 +423,7 @@ class RaftNode:
         """调用者持锁；按索引执行已提交前缀，重复心跳不会重复执行。"""
         while self.last_applied < self.commit_index:
             entry = self.log[self.last_applied]
-            result = self._state_machine.apply(entry.command)
+            result = self._state_machine.apply(entry.command, self.last_applied + 1)
             self._apply_results.append(result)
             self.last_applied += 1
             emit("entry_applied", nodeId=self.node_id, currentTerm=self.current_term,
@@ -373,7 +432,7 @@ class RaftNode:
         self._condition.notify_all()
 
     def _receive_response(self, peer_id: str, path: str, request: dict,
-                          future: Future) -> None:
+                          future: Future, read_votes: set[str] | None, heartbeat_only: bool) -> None:
         sent_term = request["term"]
         flag = "voteGranted" if path == "/raft/request-vote" else "success"
         try:
@@ -384,40 +443,51 @@ class RaftNode:
             emit("rpc_failed", level=logging.DEBUG, nodeId=self.node_id,
                  peerId=peer_id, rpc=path, error=str(exc))
         with self._condition:
-            self._busy.discard(peer_id)
+            if heartbeat_only:
+                self._heartbeat_busy.discard(peer_id)
+            elif read_votes is None:
+                self._busy.discard(peer_id)
             if not self._running or response_term is None:
                 return
-            # 锁只能防止同时修改；任期检查还要防止网络迟到的旧消息改变新状态。
             if response_term > self.current_term:
                 self._follow(response_term)
-            if (flag == "voteGranted" and accepted and self.role == "candidate"
-                    and sent_term == self.current_term == response_term):
+            if heartbeat_only:
+                return  # 额外心跳不推进复制进度，也不计入任何一次读确认。
+            if sent_term != self.current_term or response_term != self.current_term:
+                return
+            if read_votes is not None:
+                if accepted and self.role == "leader":
+                    read_votes.add(peer_id)
+                    self._condition.notify_all()
+                return  # 读探测与复制可并行，读回包不推进复制位置。
+            if flag == "voteGranted" and accepted and self.role == "candidate":
                 self._votes.add(peer_id)
                 if len(self._votes) >= self.majority:
                     self._become_leader()
-            elif (flag == "success" and self.role == "leader"
-                  and sent_term == self.current_term == response_term):
-                if accepted:
-                    covered = request["prevLogIndex"] + len(request["entries"])
-                    self.match_index[peer_id] = max(self.match_index[peer_id], covered)
-                    self.next_index[peer_id] = covered + 1
-                    self._advance_commit()
-                    if covered < len(self.log) or request["leaderCommit"] < self.commit_index:
-                        self._schedule_replication()
-                else:
-                    previous = request["prevLogIndex"]
-                    hint = response.get("nextIndexHint")
-                    if type(hint) is int and 1 <= hint <= previous:
-                        self.next_index[peer_id] = hint
-                        # 对端日志变短了，旧的复制确认需要重新核实。
-                        self.match_index[peer_id] = 0
-                        emit("replication_rewind", nodeId=self.node_id,
-                             currentTerm=self.current_term, peerId=peer_id,
-                             prevLogIndex=previous, nextIndex=hint)
-                        self._schedule_replication()
-                    else:
-                        # 无有效提示时仍回退一格，等下一轮心跳重试。
-                        self.next_index[peer_id] = max(1, previous)
+            elif flag == "success" and self.role == "leader":
+                self._record_replication(peer_id, request, response, accepted)
+
+    def _record_replication(self, peer_id: str, request: dict, response: dict,
+                            accepted: bool) -> None:
+        previous = request["prevLogIndex"]
+        if accepted:
+            covered = previous + len(request["entries"])
+            self.match_index[peer_id] = covered
+            self.next_index[peer_id] = covered + 1
+            self._advance_commit()
+            if covered < len(self.log) or request["leaderCommit"] < self.commit_index:
+                self._schedule_replication()
+            return
+
+        hint = response.get("nextIndexHint")
+        retry = hint if type(hint) is int and 1 <= hint <= previous else previous
+        if retry < self.next_index[peer_id]:
+            # 重启的副本会丢失整个内存日志，原来确认的前缀不再可靠。
+            self.match_index[peer_id] = min(self.match_index[peer_id], retry - 1)
+            self.next_index[peer_id] = retry
+            emit("replication_rewind", nodeId=self.node_id, currentTerm=self.current_term,
+                 peerId=peer_id, prevLogIndex=previous, nextIndex=retry)
+            self._schedule_replication()
 
     def _run(self) -> None:
         with self._condition:
